@@ -539,19 +539,32 @@ async function getReadyServerConnection(
     executeOptions,
   );
   const timeoutMilliseconds = 10000;
-  const timeout = new Promise((accept, _) =>
-    setTimeout(() => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise((accept, _) => {
+    timer = setTimeout(() => {
       accept(
         `Timed out after getting no response for ${timeoutMilliseconds} milliseconds.`,
       );
-    }, timeoutMilliseconds)
-  );
-  const result = await Promise.race([isready, timeout]);
+    }, timeoutMilliseconds);
+  });
+  let result;
+  try {
+    result = await Promise.race([isready, timeout]);
+  } catch (e) {
+    // the caller never gets the connection, so nobody else can close it
+    conn.close();
+    throw e;
+  } finally {
+    // otherwise the timer stays armed for the full ten seconds after a response
+    clearTimeout(timer);
+  }
   if (typeof result === "string") {
+    // timed out: closing also ends the pending read of the isready command
+    conn.close();
     return result;
   } else if (result !== true) {
     conn.close();
-    return `Expected isready command to return true, returned ${isready} instead. Closing connection.`;
+    return `Expected isready command to return true, returned ${result} instead. Closing connection.`;
   } else {
     return conn;
   }
@@ -708,16 +721,72 @@ async function executeJulia(
   options: JuliaExecuteOptions,
 ): Promise<JupyterNotebook> {
   const conn = await getJuliaServerConnection(options);
-  const transportOptions = await pollTransportFile(options);
-  const file = options.target.input;
-  if (options.oneShot || options.format.execute[kExecuteDaemonRestart]) {
-    const isopen = await writeJuliaCommand(
-      conn,
-      { type: "isopen", content: { file } },
-      transportOptions.key,
-      options,
-    );
-    if (isopen) {
+  // The process exits right after a CLI render and takes the connection with
+  // it, but a caller that renders in-process (quarto's tests, preview) keeps
+  // one open connection per render if it is not closed here.
+  try {
+    const transportOptions = await pollTransportFile(options);
+    const file = options.target.input;
+    if (options.oneShot || options.format.execute[kExecuteDaemonRestart]) {
+      const isopen = await writeJuliaCommand(
+        conn,
+        { type: "isopen", content: { file } },
+        transportOptions.key,
+        options,
+      );
+      if (isopen) {
+        await writeJuliaCommand(
+          conn,
+          { type: "close", content: { file } },
+          transportOptions.key,
+          options,
+        );
+      }
+    }
+
+    const sourceRanges = buildSourceRanges(options.target.markdown);
+
+    let response;
+    try {
+      response = await writeJuliaCommand(
+        conn,
+        { type: "run", content: { file, options, sourceRanges } },
+        transportOptions.key,
+        options,
+        (update: ProgressUpdate) => {
+          const n = update.nChunks.toString();
+          const i = update.chunkIndex.toString();
+          const i_padded = `${" ".repeat(n.length - i.length)}${i}`;
+          const ncols = getConsoleColumns() ?? 80;
+          const firstPart = `Running [${i_padded}/${n}] at line ${update.line}:  `;
+          const firstPartLength = firstPart.length;
+          const sigLine = firstSignificantLine(
+            update.source,
+            Math.max(0, ncols - firstPartLength),
+          );
+          quarto.console.info(`${firstPart}${sigLine}`);
+        },
+      );
+    } catch (e) {
+      if (options.oneShot) {
+        try {
+          await writeJuliaCommand(
+            conn,
+            { type: "close", content: { file } },
+            transportOptions.key,
+            options,
+          );
+        } catch (closeError) {
+          // must not mask the run error which is the actual diagnostic
+          quarto.console.warning(
+            `Could not close the julia worker after the failed run, it may stay open until the server exits:\n${closeError}`,
+          );
+        }
+      }
+      throw e;
+    }
+
+    if (options.oneShot) {
       await writeJuliaCommand(
         conn,
         { type: "close", content: { file } },
@@ -725,60 +794,11 @@ async function executeJulia(
         options,
       );
     }
+
+    return response.notebook;
+  } finally {
+    conn.close();
   }
-
-  const sourceRanges = buildSourceRanges(options.target.markdown);
-
-  let response;
-  try {
-    response = await writeJuliaCommand(
-      conn,
-      { type: "run", content: { file, options, sourceRanges } },
-      transportOptions.key,
-      options,
-      (update: ProgressUpdate) => {
-        const n = update.nChunks.toString();
-        const i = update.chunkIndex.toString();
-        const i_padded = `${" ".repeat(n.length - i.length)}${i}`;
-        const ncols = getConsoleColumns() ?? 80;
-        const firstPart = `Running [${i_padded}/${n}] at line ${update.line}:  `;
-        const firstPartLength = firstPart.length;
-        const sigLine = firstSignificantLine(
-          update.source,
-          Math.max(0, ncols - firstPartLength),
-        );
-        quarto.console.info(`${firstPart}${sigLine}`);
-      },
-    );
-  } catch (e) {
-    if (options.oneShot) {
-      try {
-        await writeJuliaCommand(
-          conn,
-          { type: "close", content: { file } },
-          transportOptions.key,
-          options,
-        );
-      } catch (closeError) {
-        // must not mask the run error which is the actual diagnostic
-        quarto.console.warning(
-          `Could not close the julia worker after the failed run, it may stay open until the server exits:\n${closeError}`,
-        );
-      }
-    }
-    throw e;
-  }
-
-  if (options.oneShot) {
-    await writeJuliaCommand(
-      conn,
-      { type: "close", content: { file } },
-      transportOptions.key,
-      options,
-    );
-  }
-
-  return response.notebook;
 }
 
 interface ProgressUpdate {
@@ -1052,16 +1072,18 @@ async function logStatus() {
   const successfullyConnected = typeof conn !== "string";
 
   if (successfullyConnected) {
-    const status: string = await writeJuliaCommand(
-      conn,
-      { type: "status", content: {} },
-      transportOptions.key,
-      {} as JuliaExecuteOptions,
-    );
+    try {
+      const status: string = await writeJuliaCommand(
+        conn,
+        { type: "status", content: {} },
+        transportOptions.key,
+        {} as JuliaExecuteOptions,
+      );
 
-    Deno.stdout.writeSync((new TextEncoder()).encode(status));
-
-    conn.close();
+      Deno.stdout.writeSync((new TextEncoder()).encode(status));
+    } finally {
+      conn.close();
+    }
   } else {
     quarto.console.info(`Found transport file but can't connect to control server.`);
   }
@@ -1109,14 +1131,16 @@ async function connectAndWriteJuliaCommandToRunningServer<
   const successfullyConnected = typeof conn !== "string";
 
   if (successfullyConnected) {
-    const result = await writeJuliaCommand(
-      conn,
-      command,
-      transportOptions.key,
-      {} as JuliaExecuteOptions,
-    );
-    conn.close();
-    return result;
+    try {
+      return await writeJuliaCommand(
+        conn,
+        command,
+        transportOptions.key,
+        {} as JuliaExecuteOptions,
+      );
+    } finally {
+      conn.close();
+    }
   } else {
     throw new Error(
       `Found transport file but can't connect to control server.`,
