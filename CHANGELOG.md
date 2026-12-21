@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- The engine now closes its connection to the Julia server when a render or a `quarto call engine julia` command finishes or fails, and clears the 10 second readiness timer once the server has answered. A process that renders several documents, such as `quarto preview`, no longer keeps one open connection per render [#NN](https://github.com/PumasAI/quarto-julia-engine/pull/NN).
+
 ## [0.2.3](https://github.com/PumasAI/quarto-julia-engine/releases/tag/v0.2.3) - 2026-10-21
 
 - Updated to QuartoNotebookRunner 0.18.5 [#16](https://github.com/PumasAI/quarto-julia-engine/pull/16):
